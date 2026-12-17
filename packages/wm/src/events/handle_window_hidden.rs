@@ -17,6 +17,14 @@ pub fn handle_window_hidden(
   if let Some(window) = found_window {
     info!("Window hidden: {window}");
 
+    #[cfg(target_os = "windows")]
+    {
+      use crate::traits::CommonGetters;
+      if state.browser_starts.contains_key(&window.id()) {
+        return Ok(());
+      }
+    }
+
     // Update the display state.
     if config.value.general.hide_method != HideMethod::PlaceInCorner
       && window.display_state() == DisplayState::Hiding

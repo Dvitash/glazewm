@@ -285,6 +285,21 @@ fn redraw_containers(
       DisplayState::Showing | DisplayState::Shown
     );
 
+    #[cfg(target_os = "windows")]
+    let is_visible = if state.browser_starts.contains_key(&window.id()) {
+      if !is_visible {
+        // The workspace now owns the cloak, including the eventual reveal.
+        state.browser_starts.remove(&window.id());
+      } else if window.state() != WindowState::Tiling
+        || config.value.general.hide_method != HideMethod::Cloak
+      {
+        state.cancel_browser_start(window);
+      }
+      is_visible && !state.browser_starts.contains_key(&window.id())
+    } else {
+      is_visible
+    };
+
     if let Err(err) =
       reposition_window(window, *hide_corner, &z_order, is_visible, config)
     {

@@ -36,6 +36,10 @@ pub struct WmState {
 
   pub pending_sync: PendingSync,
 
+  #[cfg(target_os = "windows")]
+  pub browser_starts:
+    std::collections::HashMap<Uuid, crate::browser_start::BrowserStart>,
+
   /// Name of the most recently focused workspace.
   ///
   /// Used for the `general.toggle_workspace_on_refocus` option on
@@ -87,6 +91,8 @@ impl WmState {
       root_container: RootContainer::new(),
       dispatcher,
       pending_sync: PendingSync::default(),
+      #[cfg(target_os = "windows")]
+      browser_starts: Default::default(),
       prev_effects_window: None,
       recent_workspace_name: None,
       unmanaged_or_minimized_timestamp: None,
@@ -697,6 +703,9 @@ impl Drop for WmState {
       // Reset any effects on Windows.
       #[cfg(target_os = "windows")]
       {
+        // ShowWindow alone doesn't release the shell cloak. A new manager
+        // would otherwise skip these windows when populating its tree.
+        let _ = window.native().set_cloaked(false);
         if let Err(err) = window.native().show() {
           warn!("Failed to show window: {:?}", err);
         }

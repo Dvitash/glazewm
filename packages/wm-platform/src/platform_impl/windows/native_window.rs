@@ -83,13 +83,12 @@ impl NativeWindow {
 
   /// Implements [`NativeWindow::process_name`].
   pub(crate) fn process_name(&self) -> crate::Result<String> {
-    let mut process_id = 0u32;
-    unsafe {
-      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut process_id));
-    }
-
     let process_handle = unsafe {
-      OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id)
+      OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION,
+        false,
+        self.process_id(),
+      )
     }?;
 
     let mut buffer = [0u16; 256];
@@ -315,6 +314,14 @@ impl NativeWindow {
   /// Implements [`NativeWindowWindowsExt::hwnd`].
   pub(crate) fn hwnd(&self) -> HWND {
     HWND(self.handle)
+  }
+
+  pub(crate) fn process_id(&self) -> u32 {
+    let mut id = 0;
+    unsafe {
+      GetWindowThreadProcessId(self.hwnd(), Some(&raw mut id));
+    }
+    id
   }
 
   /// Implements [`NativeWindowWindowsExt::class_name`].

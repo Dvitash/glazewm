@@ -27,7 +27,11 @@ pub fn handle_window_shown(
     }
   } else if !state.ignored_windows.contains(&native_window) {
     // If the window is not managed and not explicitly ignored, manage it.
-    manage_window(native_window, None, state, config)?;
+    manage_window(native_window.clone(), None, state, config)?;
+    #[cfg(target_os = "windows")]
+    if let Some(window) = state.window_from_native(&native_window) {
+      state.begin_browser_start(&window, config);
+    }
   }
 
   Ok(())

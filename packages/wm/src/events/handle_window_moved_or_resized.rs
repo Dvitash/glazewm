@@ -168,6 +168,8 @@ pub fn handle_window_moved_or_resized(
     };
 
     if is_drag_start {
+      #[cfg(target_os = "windows")]
+      state.cancel_browser_start(&window);
       tracing::info!("Window started dragging: {window}");
 
       window.set_active_drag(Some(ActiveDrag {
@@ -191,6 +193,11 @@ pub fn handle_window_moved_or_resized(
       #[cfg(target_os = "windows")]
       update_drag_state(&window, &frame_position, state, config)?;
 
+      return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    if state.browser_moved(&window, &frame_position)? {
       return Ok(());
     }
 

@@ -156,6 +156,9 @@ pub trait NativeWindowWindowsExt {
   /// This method is only available on Windows.
   fn hwnd(&self) -> HWND;
 
+  /// ID of the process owning the window, or zero for a stale handle.
+  fn process_id(&self) -> u32;
+
   /// Gets the class name of the window.
   ///
   /// # Platform-specific
@@ -333,6 +336,10 @@ impl NativeWindowWindowsExt for NativeWindow {
 
   fn hwnd(&self) -> HWND {
     self.inner.hwnd()
+  }
+
+  fn process_id(&self) -> u32 {
+    self.inner.process_id()
   }
 
   fn class_name(&self) -> crate::Result<String> {

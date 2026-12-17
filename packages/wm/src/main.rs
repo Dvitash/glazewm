@@ -34,6 +34,8 @@ use crate::{
   wm::WindowManager,
 };
 
+#[cfg(target_os = "windows")]
+mod browser_start;
 mod commands;
 mod events;
 mod ipc_server;
@@ -185,7 +187,18 @@ async fn start_wm(
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
   loop {
+    #[cfg(target_os = "windows")]
+    let browser_timer = browser_start::wait(wm.state.browser_deadline());
+    #[cfg(not(target_os = "windows"))]
+    let browser_timer = std::future::pending::<()>();
+
     let res = tokio::select! {
+      _ = browser_timer => {
+        #[cfg(target_os = "windows")]
+        { wm.state.finish_browser_starts(&config) }
+        #[cfg(not(target_os = "windows"))]
+        { Ok(()) }
+      },
       _ = signal::ctrl_c() => {
         tracing::info!("Received SIGINT signal.");
         break;
