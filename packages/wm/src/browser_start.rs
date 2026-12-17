@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 use wm_common::{HideMethod, WindowState};
-use wm_platform::{NativeWindowWindowsExt, Rect};
+use wm_platform::{NativeWindowWindowsExt, OpacityValue, Rect};
 
 use crate::{
   commands::general::platform_sync,
@@ -65,8 +65,14 @@ impl WmState {
       return;
     }
 
-    if let Err(err) = window.native().set_cloaked(true) {
-      tracing::warn!("Could not cloak Zen during restore: {err}");
+    // Cloak only until the first layout. A window left shell-cloaked
+    // during session restore makes Zen open a second browser window.
+    let _ = window.native().set_cloaked(true);
+    if let Err(err) = window
+      .native()
+      .set_transparency(&OpacityValue::from_alpha(0))
+    {
+      tracing::warn!("Could not hide Zen during restore: {err}");
     }
     self.browser_starts.insert(
       window.id(),
@@ -112,7 +118,10 @@ impl WmState {
 
   pub fn cancel_browser_start(&mut self, window: &WindowContainer) {
     if self.browser_starts.remove(&window.id()).is_some() {
-      if let Err(err) = window.native().set_cloaked(false) {
+      if let Err(err) = window
+        .native()
+        .set_transparency(&OpacityValue::from_alpha(u8::MAX))
+      {
         tracing::warn!("Could not reveal Zen: {err}");
       }
     }
@@ -123,7 +132,7 @@ impl WmState {
   }
 
   // Session restore may be disabled, clamped to another display, or emit
-  // no final event. Never leave a window cloaked waiting for an event.
+  // no final event. Never leave a window hidden waiting for an event.
   pub fn finish_browser_starts(
     &mut self,
     config: &UserConfig,
