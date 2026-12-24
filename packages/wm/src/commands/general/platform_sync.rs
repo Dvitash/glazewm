@@ -169,6 +169,48 @@ fn windows_to_bring_to_front(
   Ok(windows_to_bring_to_front)
 }
 
+/// Metadata for a single window queued for a redraw pass.
+struct RedrawWindow<'a> {
+  window: &'a WindowContainer,
+  hide_corner: HideCorner,
+  z_order: WindowZOrder,
+  is_visible: bool,
+}
+
+/// Orders windows for redraw so displayed workspaces are processed before
+/// hidden workspaces, while preserving reverse focus order within each
+/// group.
+///
+/// Within each group, the least recently focused window is processed first
+/// and the most recently focused window is processed last so z-order
+/// stacking places the focused window on top.
+fn order_windows_to_update<'a>(
+  windows_to_redraw: &'a [WindowContainer],
+  windows_to_bring_to_front: &'a [WindowContainer],
+  descendant_focus_order: &[Container],
+) -> Vec<&'a WindowContainer> {
+  let mut windows = windows_to_redraw
+    .iter()
+    .chain(windows_to_bring_to_front)
+    .unique_by(|window| window.id())
+    .collect::<Vec<_>>();
+
+  windows.sort_by_key(|window| {
+    let is_displayed = window
+      .workspace()
+      .is_some_and(|workspace| workspace.is_displayed());
+
+    let focus_position = descendant_focus_order
+      .iter()
+      .position(|order| order.id() == window.id());
+
+    (is_displayed, focus_position)
+  });
+
+  windows.reverse();
+  windows
+}
+
 #[allow(clippy::too_many_lines)]
 fn redraw_containers(
   focused_container: &Container,
@@ -179,35 +221,23 @@ fn redraw_containers(
   let windows_to_bring_to_front =
     windows_to_bring_to_front(focused_container, state)?;
 
-  let windows_to_update = {
-    let mut windows = windows_to_redraw
-      .iter()
-      .chain(&windows_to_bring_to_front)
-      .unique_by(|window| window.id())
-      .collect::<Vec<_>>();
+  let descendant_focus_order = state
+    .root_container
+    .descendant_focus_order()
+    .collect::<Vec<_>>();
 
-    let descendant_focus_order = state
-      .root_container
-      .descendant_focus_order()
-      .collect::<Vec<_>>();
-
-    // Sort the windows to update by their focus order. The most recently
-    // focused window will be updated first.
-    // TODO: To reduce flicker, redraw windows that will be shown first,
-    // then redraw the ones to be hidden last.
-    windows.sort_by_key(|window| {
-      descendant_focus_order
-        .iter()
-        .position(|order| order.id() == window.id())
-    });
-
-    windows
-  };
+  let windows_to_update = order_windows_to_update(
+    &windows_to_redraw,
+    &windows_to_bring_to_front,
+    &descendant_focus_order,
+  );
 
   // Get monitors by their optimal hide corner.
   let monitors_by_hide_corner = state.monitors_by_hide_corner();
 
-  for window in windows_to_update.iter().rev() {
+  let mut redraw_entries = Vec::with_capacity(windows_to_redraw.len());
+
+  for window in windows_to_update {
     let should_bring_to_front = windows_to_bring_to_front.contains(window);
 
     let workspace =
@@ -290,31 +320,108 @@ fn redraw_containers(
       state.cancel_browser_start(window);
     }
 
-    if let Err(err) =
-      reposition_window(window, *hide_corner, &z_order, is_visible, config)
+    redraw_entries.push(RedrawWindow {
+      window,
+      hide_corner: *hide_corner,
+      z_order,
+      is_visible,
+    });
+  }
+
+  #[cfg(target_os = "windows")]
+  if config.value.general.hide_method == HideMethod::PlaceInCorner {
+    for entry in &redraw_entries {
+      if let Err(err) = reposition_window(
+        entry.window,
+        entry.hide_corner,
+        &entry.z_order,
+        entry.is_visible,
+        config,
+      ) {
+        tracing::warn!("Failed to set window position: {}", err);
+      }
+    }
+  } else {
+    // 1. Position and z-order windows on displayed workspaces while
+    //    newly-shown windows are still cloaked or hidden.
+    for entry in redraw_entries.iter().filter(|entry| entry.is_visible) {
+      if let Err(err) =
+        reposition_window_bounds(entry.window, &entry.z_order, true)
+      {
+        tracing::warn!("Failed to set window position: {}", err);
+      }
+    }
+
+    // 2. Reveal all target-workspace windows back-to-back before hiding
+    //    the previous workspace so the desktop wallpaper never flashes in
+    //    between.
+    for entry in redraw_entries
+      .iter()
+      .filter(|entry| entry.is_visible && entry.window.active_drag().is_none())
     {
+      if let Err(err) = set_window_visibility(entry.window, true, config) {
+        tracing::warn!("Failed to show window: {}", err);
+      }
+    }
+
+    // 3. Hide all previous-workspace windows back-to-back immediately
+    //    after target windows are visible.
+    for entry in redraw_entries.iter().filter(|entry| {
+      !entry.is_visible && entry.window.active_drag().is_none()
+    }) {
+      if let Err(err) = set_window_visibility(entry.window, false, config)
+      {
+        tracing::warn!("Failed to hide window: {}", err);
+      }
+    }
+
+    // 4. Reposition hidden windows after they are invisible, without
+    //    disturbing the visible workspace's z-order.
+    for entry in redraw_entries.iter().filter(|entry| !entry.is_visible) {
+      if let Err(err) =
+        reposition_window_bounds(entry.window, &entry.z_order, false)
+      {
+        tracing::warn!("Failed to set window position: {}", err);
+      }
+    }
+  }
+
+  #[cfg(not(target_os = "windows"))]
+  for entry in &redraw_entries {
+    if let Err(err) = reposition_window(
+      entry.window,
+      entry.hide_corner,
+      &entry.z_order,
+      entry.is_visible,
+      config,
+    ) {
       tracing::warn!("Failed to set window position: {}", err);
     }
+  }
+
+  // Apply fullscreen and taskbar shell updates after all visibility
+  // transitions complete so Explorer COM IPC never stalls between
+  // showing and hiding workspaces.
+  #[cfg(target_os = "windows")]
+  for entry in &redraw_entries {
+    let window = entry.window;
 
     // Whether the window is either transitioning to or from fullscreen.
     // TODO: This check can be improved since `prev_state` can be
     // fullscreen without it needing to be marked as not fullscreen.
-    #[cfg(target_os = "windows")]
-    {
-      let is_transitioning_fullscreen =
-        match (window.prev_state(), window.state()) {
-          (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
-          (Some(WindowState::Fullscreen(_)), _) => true,
-          _ => false,
-        };
+    let is_transitioning_fullscreen =
+      match (window.prev_state(), window.state()) {
+        (Some(_), WindowState::Fullscreen(s)) if !s.maximized => true,
+        (Some(WindowState::Fullscreen(_)), _) => true,
+        _ => false,
+      };
 
-      if is_transitioning_fullscreen {
-        if let Err(err) = window.native().mark_fullscreen(matches!(
-          window.state(),
-          WindowState::Fullscreen(_)
-        )) {
-          tracing::warn!("Failed to mark window as fullscreen: {}", err);
-        }
+    if is_transitioning_fullscreen {
+      if let Err(err) = window.native().mark_fullscreen(matches!(
+        window.state(),
+        WindowState::Fullscreen(_)
+      )) {
+        tracing::warn!("Failed to mark window as fullscreen: {}", err);
       }
     }
 
@@ -322,7 +429,6 @@ fn redraw_containers(
     // effect). Since cloaked windows are normally always visible in the
     // taskbar, we only need to set visibility if `show_all_in_taskbar` is
     // `false`.
-    #[cfg(target_os = "windows")]
     if config.value.general.hide_method == HideMethod::Cloak
       && !config.value.general.show_all_in_taskbar
       && matches!(
@@ -330,7 +436,8 @@ fn redraw_containers(
         DisplayState::Showing | DisplayState::Hiding
       )
     {
-      if let Err(err) = window.native().set_taskbar_visibility(is_visible)
+      if let Err(err) =
+        window.native().set_taskbar_visibility(entry.is_visible)
       {
         tracing::warn!("Failed to set taskbar visibility: {}", err);
       }
@@ -340,6 +447,7 @@ fn redraw_containers(
   Ok(())
 }
 
+/// Repositions a window for `HideMethod::PlaceInCorner` (and macOS).
 fn reposition_window(
   window: &WindowContainer,
   hide_corner: HideCorner,
@@ -349,10 +457,6 @@ fn reposition_window(
   is_visible: bool,
   config: &UserConfig,
 ) -> anyhow::Result<()> {
-  let rect = window
-    .to_rect()?
-    .apply_delta(&window.total_border_delta()?, None);
-
   // For `HideMethod::PlaceInCorner`, we need to reposition hidden windows
   // to the corner of the monitor.
   if config.value.general.hide_method == HideMethod::PlaceInCorner
@@ -389,88 +493,134 @@ fn reposition_window(
     return Ok(());
   }
 
+  #[cfg(target_os = "macos")]
+  {
+    let rect = window
+      .to_rect()?
+      .apply_delta(&window.total_border_delta()?, None);
+
+    if window.active_drag().is_some() {
+      window.native().resize(rect.width(), rect.height())?;
+    } else {
+      window.native().set_frame(&rect)?;
+    }
+  }
+
+  #[cfg(target_os = "windows")]
+  {
+    reposition_window_bounds(window, z_order, is_visible)?;
+
+    if window.active_drag().is_none() {
+      set_window_visibility(window, is_visible, config)?;
+    }
+  }
+
+  Ok(())
+}
+
+/// Applies position, size, restore/minimize/maximize state, and z-order to
+/// a Windows native window without changing its cloak or show state.
+#[cfg(target_os = "windows")]
+fn reposition_window_bounds(
+  window: &WindowContainer,
+  z_order: &WindowZOrder,
+  is_visible: bool,
+) -> anyhow::Result<()> {
+  use wm_platform::{
+    SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOCOPYBITS,
+    SWP_NOSENDCHANGING, SWP_NOZORDER, WS_MAXIMIZEBOX,
+  };
+
+  let rect = window
+    .to_rect()?
+    .apply_delta(&window.total_border_delta()?, None);
+
   if window.active_drag().is_some() {
     window.native().resize(rect.width(), rect.height())?;
-  } else {
-    #[cfg(target_os = "macos")]
-    window.native().set_frame(&rect)?;
+    return Ok(());
+  }
 
-    #[cfg(target_os = "windows")]
-    {
-      use wm_platform::{
-        SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOCOPYBITS, SWP_NOSENDCHANGING, WS_MAXIMIZEBOX,
-      };
+  // Restore window if it's minimized/maximized and shouldn't be. This
+  // is needed to be able to move and resize it.
+  let should_restore = match &window.state() {
+    // Need to restore window if transitioning from maximized
+    // fullscreen to non-maximized fullscreen.
+    WindowState::Fullscreen(fullscreen) => {
+      !fullscreen.maximized && window.native().is_maximized()?
+    }
+    // No need to restore window if it'll be minimized. Transitioning
+    // from maximized to minimized works without having to
+    // restore.
+    WindowState::Minimized => false,
+    _ => {
+      window.native().is_minimized()? || window.native().is_maximized()?
+    }
+  };
 
-      // Restore window if it's minimized/maximized and shouldn't be. This
-      // is needed to be able to move and resize it.
-      let should_restore = match &window.state() {
-        // Need to restore window if transitioning from maximized
-        // fullscreen to non-maximized fullscreen.
-        WindowState::Fullscreen(fullscreen) => {
-          !fullscreen.maximized && window.native().is_maximized()?
-        }
-        // No need to restore window if it'll be minimized. Transitioning
-        // from maximized to minimized works without having to
-        // restore.
-        WindowState::Minimized => false,
-        _ => {
-          window.native().is_minimized()?
-            || window.native().is_maximized()?
-        }
-      };
+  if should_restore {
+    // Restoring to position has the same effect as `ShowWindow` with
+    // `SW_RESTORE`, but doesn't cause a flicker.
+    window.native().restore(Some(&rect))?;
+  }
 
-      if should_restore {
-        // Restoring to position has the same effect as `ShowWindow` with
-        // `SW_RESTORE`, but doesn't cause a flicker.
-        window.native().restore(Some(&rect))?;
-      }
+  let mut swp_flags = SWP_NOACTIVATE
+    | SWP_NOCOPYBITS
+    | SWP_NOSENDCHANGING
+    | SWP_ASYNCWINDOWPOS;
 
-      let mut swp_flags = SWP_NOACTIVATE
-        | SWP_NOCOPYBITS
-        | SWP_NOSENDCHANGING
-        | SWP_ASYNCWINDOWPOS;
+  // Hidden windows must not alter the z-order of visible windows.
+  if !is_visible {
+    swp_flags |= SWP_NOZORDER;
+  }
 
-      match &window.state() {
-        WindowState::Minimized => {
-          if !window.native().is_minimized()? {
-            window.native().minimize()?;
-          }
-        }
-        WindowState::Fullscreen(fullscreen)
-          if fullscreen.maximized
-            && window.native().has_window_style(WS_MAXIMIZEBOX) =>
-        {
-          if !window.native().is_maximized()? {
-            window.native().maximize()?;
-          }
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-        }
-        _ => {
-          swp_flags |= SWP_FRAMECHANGED;
-
-          window.native().set_window_pos(z_order, &rect, swp_flags)?;
-
-          // When there's a mismatch between the DPI of the monitor and the
-          // window, the window might be sized incorrectly after the first
-          // move. If we set the position twice, inconsistencies after the
-          // first move are resolved.
-          if window.has_pending_dpi_adjustment() {
-            window.native().set_window_pos(z_order, &rect, swp_flags)?;
-          }
-        }
-      }
-
-      // Set visibility based on the hide method.
-      if config.value.general.hide_method == HideMethod::Cloak {
-        window.native().set_cloaked(!is_visible)?;
-      } else if is_visible {
-        window.native().show()?;
-      } else {
-        window.native().hide()?;
+  match &window.state() {
+    WindowState::Minimized => {
+      if !window.native().is_minimized()? {
+        window.native().minimize()?;
       }
     }
+    WindowState::Fullscreen(fullscreen)
+      if fullscreen.maximized
+        && window.native().has_window_style(WS_MAXIMIZEBOX) =>
+    {
+      if !window.native().is_maximized()? {
+        window.native().maximize()?;
+      }
+
+      window.native().set_window_pos(z_order, &rect, swp_flags)?;
+    }
+    _ => {
+      swp_flags |= SWP_FRAMECHANGED;
+
+      window.native().set_window_pos(z_order, &rect, swp_flags)?;
+
+      // When there's a mismatch between the DPI of the monitor and the
+      // window, the window might be sized incorrectly after the first
+      // move. If we set the position twice, inconsistencies after the
+      // first move are resolved.
+      if window.has_pending_dpi_adjustment() {
+        window.native().set_window_pos(z_order, &rect, swp_flags)?;
+      }
+    }
+  }
+
+  Ok(())
+}
+
+/// Applies the configured visibility method (cloak or show/hide) to a
+/// Windows native window.
+#[cfg(target_os = "windows")]
+fn set_window_visibility(
+  window: &WindowContainer,
+  is_visible: bool,
+  config: &UserConfig,
+) -> anyhow::Result<()> {
+  if config.value.general.hide_method == HideMethod::Cloak {
+    window.native().set_cloaked(!is_visible)?;
+  } else if is_visible {
+    window.native().show()?;
+  } else {
+    window.native().hide()?;
   }
 
   Ok(())
@@ -622,3 +772,90 @@ fn apply_transparency_effect(
 
   _ = window.native().set_transparency(transparency);
 }
+
+#[cfg(test)]
+mod tests {
+  use super::order_windows_to_update;
+  use crate::{
+    commands::container::{attach_container, set_focused_descendant},
+    models::{
+      Monitor, RootContainer, TilingWindow, WindowContainer, Workspace,
+    },
+    traits::CommonGetters,
+  };
+
+  #[test]
+  fn orders_displayed_workspace_windows_before_hidden_ones() {
+    let root = RootContainer::new();
+
+    let old_focused = TilingWindow::mock().title("old_focused".into()).call();
+    let old_secondary =
+      TilingWindow::mock().title("old_secondary".into()).call();
+    let new_focused = TilingWindow::mock().title("new_focused".into()).call();
+    let new_secondary =
+      TilingWindow::mock().title("new_secondary".into()).call();
+
+    let old_workspace = Workspace::mock()
+      .name("1".into())
+      .tiling_containers(vec![
+        old_focused.clone().into(),
+        old_secondary.clone().into(),
+      ])
+      .call();
+
+    let new_workspace = Workspace::mock()
+      .name("2".into())
+      .tiling_containers(vec![
+        new_focused.clone().into(),
+        new_secondary.clone().into(),
+      ])
+      .call();
+
+    let monitor = Monitor::mock()
+      .workspaces(vec![old_workspace.clone(), new_workspace.clone()])
+      .call();
+
+    attach_container(&monitor.into(), &root.clone().into(), None).unwrap();
+
+    // Establish focus order inside each workspace, then switch to
+    // `new_workspace` so `new_workspace` becomes displayed and
+    // `old_workspace` becomes hidden.
+    set_focused_descendant(&old_secondary.clone().into(), None);
+    set_focused_descendant(&old_focused.clone().into(), None);
+    set_focused_descendant(&new_secondary.clone().into(), None);
+    set_focused_descendant(&new_focused.clone().into(), None);
+
+    assert!(new_workspace.is_displayed());
+    assert!(!old_workspace.is_displayed());
+
+    let windows_to_redraw: Vec<WindowContainer> = vec![
+      old_focused.clone().into(),
+      old_secondary.clone().into(),
+      new_focused.clone().into(),
+      new_secondary.clone().into(),
+    ];
+    let windows_to_bring_to_front: Vec<WindowContainer> =
+      vec![new_focused.clone().into(), new_secondary.clone().into()];
+    let focus_order = root.descendant_focus_order().collect::<Vec<_>>();
+
+    let ordered = order_windows_to_update(
+      &windows_to_redraw,
+      &windows_to_bring_to_front,
+      &focus_order,
+    );
+
+    let ordered_ids: Vec<_> =
+      ordered.iter().map(|window| window.id()).collect();
+
+    assert_eq!(
+      ordered_ids,
+      vec![
+        new_secondary.id(),
+        new_focused.id(),
+        old_secondary.id(),
+        old_focused.id(),
+      ]
+    );
+  }
+}
+
