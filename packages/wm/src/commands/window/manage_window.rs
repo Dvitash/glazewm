@@ -1,16 +1,20 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::{try_warn, WindowRuleEvent, WindowState, WmEvent};
-use wm_platform::{NativeWindow, RectDelta};
+use wm_common::{
+  try_warn, SpawnTarget, WindowRuleEvent, WindowState, WmEvent,
+};
+use wm_platform::{NativeWindow, Point, RectDelta};
 
 use crate::{
   commands::{
-    container::{attach_container, set_focused_descendant},
+    container::{
+      attach_container, set_focused_descendant, tiling_insertion_target,
+    },
     window::run_window_rules,
   },
   models::{
     Container, Monitor, NativeWindowProperties, NonTilingWindow,
-    TilingWindow, WindowContainer,
+    TilingWindow, WindowContainer, Workspace,
   },
   traits::{CommonGetters, PositionGetters, WindowGetters},
   user_config::UserConfig,
@@ -29,12 +33,39 @@ pub fn manage_window(
     return Ok(());
   };
 
+  let cursor_position = match config.value.window_behavior.spawn_on {
+    SpawnTarget::Cursor => state.dispatcher.cursor_position().ok(),
+    _ => None,
+  };
+
+  insert_window(
+    native_window,
+    native_properties,
+    target_parent,
+    cursor_position.as_ref(),
+    state,
+    config,
+  )
+}
+
+/// Adds a manageable window to the container tree and gives it focus.
+///
+/// `cursor_position` is only used with `SpawnTarget::Cursor`.
+fn insert_window(
+  native_window: NativeWindow,
+  native_properties: NativeWindowProperties,
+  target_parent: Option<Container>,
+  cursor_position: Option<&Point>,
+  state: &mut WmState,
+  config: &mut UserConfig,
+) -> anyhow::Result<()> {
   // Create the window instance. This may fail if the window handle has
   // already been destroyed.
   let window = try_warn!(create_window(
     native_window,
     native_properties,
     target_parent,
+    cursor_position,
     state,
     config
   ));
@@ -154,6 +185,7 @@ fn create_window(
   native_window: NativeWindow,
   native_properties: NativeWindowProperties,
   target_parent: Option<Container>,
+  cursor_position: Option<&Point>,
   state: &mut WmState,
   config: &UserConfig,
 ) -> anyhow::Result<WindowContainer> {
@@ -170,10 +202,27 @@ fn create_window(
     window_state_to_create(&native_properties, &nearest_monitor, config)?;
 
   // Attach the new window as the first child of the target parent (if
-  // provided), otherwise, add as a sibling of the focused container.
+  // provided), otherwise, add it to the workspace given by the `spawn_on`
+  // config option. The dwindle layout picks its own position when only
+  // the workspace is provided.
   let (target_parent, target_index) = match target_parent {
+    Some(Container::Workspace(workspace))
+      if config.is_dwindle_layout() =>
+    {
+      insertion_target(&window_state, &workspace, config)?
+    }
     Some(parent) => (parent, 0),
-    None => insertion_target(&window_state, state)?,
+    None => {
+      let workspace = spawn_workspace(
+        &native_properties,
+        &nearest_monitor,
+        cursor_position,
+        state,
+        config,
+      )?;
+
+      insertion_target(&window_state, &workspace, config)?
+    }
   };
 
   let target_workspace =
@@ -282,7 +331,16 @@ fn window_state_to_create(
   // workspace, it would still not be initialized as fullscreen. The window
   // needs to be within the workspace's outer gaps by at least 1px on each
   // side.
+  //
+  // On Windows, ordinary windows can also reopen at a saved size that
+  // covers the monitor (e.g. if there's no taskbar). These keep their
+  // sizing border (`WS_THICKFRAME`), whereas fullscreen windows are
+  // borderless.
+  let has_sizing_border =
+    cfg!(target_os = "windows") && native_properties.is_resizable;
+
   if !native_properties.is_maximized
+    && !has_sizing_border
     && native_properties
       .frame
       .inset(1)
@@ -308,48 +366,346 @@ fn window_state_to_create(
   Ok(WindowState::default_from_config(&config.value))
 }
 
-/// Gets where to insert a new window in the container tree.
+/// Gets the workspace to create a new window in, based on the `spawn_on`
+/// config option.
 ///
-/// Rules:
-/// - For non-tiling windows: Always append to the workspace.
-/// - For tiling windows:
-///   1. Try to insert after the focused tiling window if one exists.
-///   2. If a non-tiling window is focused, try to insert after the first
-///      tiling window found.
-///   3. If no tiling windows exist, append to the workspace.
+/// Windows with a window rule that decides where they go always start in
+/// the focused workspace, so that focus stays there once the rule has run.
+fn spawn_workspace(
+  native_properties: &NativeWindowProperties,
+  nearest_monitor: &Monitor,
+  cursor_position: Option<&Point>,
+  state: &WmState,
+  config: &UserConfig,
+) -> anyhow::Result<Workspace> {
+  let spawn_on = if config.has_placement_rule(native_properties) {
+    SpawnTarget::Focused
+  } else {
+    config.value.window_behavior.spawn_on
+  };
+
+  let monitor = match spawn_on {
+    SpawnTarget::Focused => state
+      .focused_container()
+      .context("No focused container.")?
+      .monitor()
+      .context("No focused monitor.")?,
+    SpawnTarget::Cursor => cursor_position
+      .and_then(|position| state.monitor_at_point(position))
+      .unwrap_or_else(|| nearest_monitor.clone()),
+    SpawnTarget::WindowMonitor => nearest_monitor.clone(),
+  };
+
+  monitor
+    .displayed_workspace()
+    .context("No displayed workspace.")
+}
+
+/// Gets where to insert a new window in the given workspace.
+///
+/// Tiling windows go next to the last focused tiling window if there is
+/// one. All other windows are appended to the workspace.
 ///
 /// Returns tuple of (parent container, insertion index).
 fn insertion_target(
   window_state: &WindowState,
-  state: &WmState,
+  workspace: &Workspace,
+  config: &UserConfig,
 ) -> anyhow::Result<(Container, usize)> {
-  let focused_container =
-    state.focused_container().context("No focused container.")?;
-
-  let focused_workspace =
-    focused_container.workspace().context("No workspace.")?;
-
-  // For tiling windows, try to find a suitable tiling window to insert
-  // next to.
   if *window_state == WindowState::Tiling {
-    let sibling = match focused_container {
-      Container::TilingWindow(_) => Some(focused_container),
-      _ => focused_workspace
-        .descendant_focus_order()
-        .find(Container::is_tiling_window),
+    tiling_insertion_target(workspace, config)
+  } else {
+    Ok((workspace.clone().into(), workspace.child_count()))
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::mem::ManuallyDrop;
+
+  use wm_common::WindowState;
+  use wm_platform::{NativeWindow, Point, Rect};
+
+  use super::insert_window;
+  use crate::{
+    commands::container::set_focused_descendant,
+    models::{
+      Monitor, NativeWindowProperties, TilingWindow, WindowContainer,
+      Workspace,
+    },
+    test_utils::{mock_bounds, MOCK_MONITOR_HEIGHT, MOCK_MONITOR_WIDTH},
+    traits::{CommonGetters, WindowGetters},
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  const ON_SECOND_MONITOR: Point = Point {
+    x: MOCK_MONITOR_WIDTH + 100,
+    y: 100,
+  };
+
+  /// Creates a state with a workspace and tiling window on each of two
+  /// adjacent monitors, where the first one has focus.
+  ///
+  /// Mock windows always have the first monitor as nearest monitor.
+  fn two_monitors() -> ManuallyDrop<WmState> {
+    let monitor = |name: &str, title: &str, x| {
+      let bounds =
+        Rect::from_xy(x, 0, MOCK_MONITOR_WIDTH, MOCK_MONITOR_HEIGHT);
+
+      Monitor::mock()
+        .bounds(bounds.clone())
+        .working_area(bounds)
+        .workspaces(vec![Workspace::mock()
+          .name(name.to_string())
+          .tiling_containers(vec![TilingWindow::mock()
+            .title(title.to_string())
+            .call()
+            .into()])
+          .call()])
+        .call()
     };
 
-    if let Some(sibling) = sibling {
-      return Ok((
-        sibling.parent().context("No parent.")?,
-        sibling.index() + 1,
+    WmState::mock(vec![
+      monitor("1", "a", 0),
+      monitor("2", "b", MOCK_MONITOR_WIDTH),
+    ])
+  }
+
+  fn open(
+    properties: NativeWindowProperties,
+    cursor_position: Option<&Point>,
+    state: &mut WmState,
+    config: &mut UserConfig,
+  ) {
+    insert_window(
+      NativeWindow::mock(),
+      properties,
+      None,
+      cursor_position,
+      state,
+      config,
+    )
+    .unwrap();
+  }
+
+  fn new_window() -> NativeWindowProperties {
+    NativeWindowProperties::mock()
+      .title("new".to_string())
+      .process_name("app".to_string())
+      .call()
+  }
+
+  fn focused_title(state: &WmState) -> String {
+    let focused = state.focused_container().unwrap();
+    let window: WindowContainer = focused.as_window_container().unwrap();
+    window.native_properties().title
+  }
+
+  #[test]
+  fn spawns_on_focused_workspace_by_default() {
+    let mut state = two_monitors();
+    let mut config = UserConfig::mock("{}");
+
+    open(
+      new_window(),
+      Some(&ON_SECOND_MONITOR),
+      &mut state,
+      &mut config,
+    );
+
+    assert_eq!(state.workspace_layout("1"), "H[a new]");
+    assert_eq!(state.workspace_layout("2"), "H[b]");
+  }
+
+  #[test]
+  fn spawns_on_cursor_monitor_and_moves_focus() {
+    let mut state = two_monitors();
+    let mut config =
+      UserConfig::mock("window_behavior: { spawn_on: 'cursor' }");
+    assert_eq!(focused_title(&state), "a");
+
+    open(
+      new_window(),
+      Some(&ON_SECOND_MONITOR),
+      &mut state,
+      &mut config,
+    );
+
+    assert_eq!(state.workspace_layout("1"), "H[a]");
+    assert_eq!(state.workspace_layout("2"), "H[b new]");
+    assert_eq!(focused_title(&state), "new");
+    assert!(state.pending_sync.needs_focus_update());
+  }
+
+  #[test]
+  fn falls_back_to_nearest_monitor_without_cursor() {
+    let mut state = two_monitors();
+    let mut config =
+      UserConfig::mock("window_behavior: { spawn_on: 'cursor' }");
+
+    let window = state.window_by_title("b");
+    set_focused_descendant(&window.into(), None);
+
+    open(new_window(), None, &mut state, &mut config);
+    assert_eq!(state.workspace_layout("1"), "H[a new]");
+  }
+
+  #[test]
+  fn spawns_on_monitor_of_window() {
+    let mut state = two_monitors();
+    let mut config =
+      UserConfig::mock("window_behavior: { spawn_on: 'window_monitor' }");
+
+    let window = state.window_by_title("b");
+    set_focused_descendant(&window.into(), None);
+
+    open(
+      new_window(),
+      Some(&ON_SECOND_MONITOR),
+      &mut state,
+      &mut config,
+    );
+
+    assert_eq!(state.workspace_layout("1"), "H[a new]");
+    assert_eq!(state.workspace_layout("2"), "H[b]");
+    assert_eq!(focused_title(&state), "new");
+  }
+
+  #[test]
+  fn window_rules_take_precedence_over_cursor() {
+    for (command, layout) in
+      [("move --workspace 3", "H[new]"), ("ignore", "H[]")]
+    {
+      let mut state = two_monitors();
+      let mut config = UserConfig::mock(&format!(
+        "
+        window_behavior: {{ spawn_on: 'cursor' }}
+        workspaces: [{{ name: '1' }}, {{ name: '2' }}, {{ name: '3' }}]
+        window_rules:
+          - commands: ['{command}']
+            match: [{{ window_process: {{ equals: 'app' }} }}]
+        "
       ));
+
+      open(
+        new_window(),
+        Some(&ON_SECOND_MONITOR),
+        &mut state,
+        &mut config,
+      );
+
+      assert_eq!(state.workspace_layout("1"), "H[a]");
+      assert_eq!(state.workspace_layout("2"), "H[b]");
+      assert_eq!(focused_title(&state), "a");
+
+      if let Some(workspace) = state.workspace_by_name("3") {
+        assert_eq!(crate::test_utils::layout(&workspace.into()), layout);
+      }
     }
   }
 
-  // Default to appending to workspace.
-  Ok((
-    focused_workspace.clone().into(),
-    focused_workspace.child_count(),
-  ))
+  #[test]
+  fn dwindle_splits_window_on_cursor_monitor() {
+    let mut state = two_monitors();
+    let mut config = UserConfig::mock(
+      "window_behavior: { spawn_on: 'cursor', tiling_layout: 'dwindle' }",
+    );
+
+    for _ in 0..2 {
+      open(
+        new_window(),
+        Some(&ON_SECOND_MONITOR),
+        &mut state,
+        &mut config,
+      );
+    }
+
+    assert_eq!(state.workspace_layout("2"), "H[b V[new new]]");
+  }
+
+  /// Existing windows are given an explicit workspace on startup.
+  #[test]
+  fn inserts_into_target_workspace() {
+    for (tiling_layout, expected) in
+      [("default", "H[new b]"), ("dwindle", "H[b new]")]
+    {
+      let mut state = two_monitors();
+      let mut config = UserConfig::mock(&format!(
+        "window_behavior: {{ tiling_layout: '{tiling_layout}' }}"
+      ));
+
+      let workspace = state.workspace_by_name("2").unwrap();
+
+      insert_window(
+        NativeWindow::mock(),
+        new_window(),
+        Some(workspace.into()),
+        None,
+        &mut state,
+        &mut config,
+      )
+      .unwrap();
+
+      assert_eq!(state.workspace_layout("2"), expected);
+    }
+  }
+
+  /// Opens a window that covers the entire monitor.
+  fn state_when_covering_monitor(
+    is_resizable: bool,
+    config: &str,
+  ) -> WindowState {
+    let mut state = two_monitors();
+    let mut config = UserConfig::mock(config);
+
+    for workspace in state.workspaces() {
+      workspace.set_gaps_config(config.value.gaps.clone());
+    }
+
+    let properties = NativeWindowProperties::mock()
+      .title("new".to_string())
+      .process_name("app".to_string())
+      .frame(mock_bounds())
+      .is_resizable(is_resizable)
+      .call();
+
+    open(properties, None, &mut state, &mut config);
+    state.window_by_title("new").state()
+  }
+
+  const GAPS: &str = "gaps: { outer_gap: { top: '10px', right: '10px', \
+                      bottom: '10px', left: '10px' } }";
+
+  #[test]
+  #[cfg(target_os = "windows")]
+  fn window_with_sizing_border_is_not_fullscreen() {
+    assert_eq!(
+      state_when_covering_monitor(true, GAPS),
+      WindowState::Tiling
+    );
+  }
+
+  #[test]
+  fn borderless_window_is_fullscreen() {
+    assert!(matches!(
+      state_when_covering_monitor(false, GAPS),
+      WindowState::Fullscreen(_)
+    ));
+  }
+
+  #[test]
+  fn window_rule_can_force_fullscreen() {
+    let config = format!(
+      "{GAPS}
+window_rules:
+  - commands: ['set-fullscreen']
+    match: [{{ window_process: {{ equals: 'app' }} }}]"
+    );
+
+    assert!(matches!(
+      state_when_covering_monitor(true, &config),
+      WindowState::Fullscreen(_)
+    ));
+  }
 }

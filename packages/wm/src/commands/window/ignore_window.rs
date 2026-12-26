@@ -4,9 +4,11 @@ use wm_common::WindowState;
 use crate::{
   commands::container::{
     detach_container, flatten_child_split_containers,
+    restore_dwindle_layout,
   },
   models::WindowContainer,
   traits::{CommonGetters, WindowGetters},
+  user_config::UserConfig,
   wm_state::WmState,
 };
 
@@ -14,9 +16,12 @@ use crate::{
 pub fn ignore_window(
   window: WindowContainer,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<()> {
   #[cfg(target_os = "windows")]
   state.cancel_browser_start(&window);
+
+  let workspace = window.workspace().context("No workspace.")?;
 
   // Create iterator of parent, grandparent, and great-grandparent.
   let ancestors = window.ancestors().take(3).collect::<Vec<_>>();
@@ -31,10 +36,13 @@ pub fn ignore_window(
     flatten_child_split_containers(ancestor)?;
   }
 
+  restore_dwindle_layout(&workspace, config)?;
+
   // Sibling containers need to be redrawn if the window was tiling.
   if window.state() == WindowState::Tiling {
     let ancestor_to_redraw = ancestors
       .into_iter()
+      .chain(std::iter::once(workspace.into()))
       .find(|ancestor| !ancestor.is_detached())
       .context("No ancestor to redraw.")?;
 

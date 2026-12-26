@@ -6,7 +6,8 @@ use crate::{
   commands::container::{
     flatten_child_split_containers, flatten_split_container,
     move_container_within_tree, resize_tiling_container,
-    set_focused_descendant, wrap_in_split_container,
+    restore_dwindle_layout, set_focused_descendant,
+    tiling_insertion_target, wrap_in_split_container,
   },
   models::{
     DirectionContainer, Monitor, NonTilingWindow, SplitContainer,
@@ -41,6 +42,7 @@ pub fn move_window_in_direction(
           &non_tiling_window.into(),
           direction,
           state,
+          config,
         ),
         _ => Ok(()),
       }
@@ -94,6 +96,7 @@ fn move_tiling_window(
       &window_to_move.into(),
       direction,
       state,
+      config,
     );
   }
 
@@ -210,6 +213,7 @@ fn move_to_workspace_in_direction(
   window_to_move: &WindowContainer,
   direction: &Direction,
   state: &mut WmState,
+  config: &UserConfig,
 ) -> anyhow::Result<()> {
   let parent = window_to_move.parent().context("No parent.")?;
   let workspace = window_to_move.workspace().context("No workspace.")?;
@@ -239,23 +243,35 @@ fn move_to_workspace_in_direction(
       window_to_move.set_insertion_target(None);
     }
 
-    let target_index = match direction {
-      Direction::Down | Direction::Right => 0,
-      _ => target_workspace.child_count(),
-    };
-
     // Focus should be reassigned within the original workspace after the
     // window is moved out. For example, if the focus order is 1. tiling
     // window and 2. fullscreen window, then we'd want to retain focus on a
     // tiling window on move.
     let focus_target = state.focus_target_after_removal(window_to_move);
 
+    let (target_parent, target_index) = match direction {
+      _ if config.is_dwindle_layout()
+        && window_to_move.is_tiling_window() =>
+      {
+        tiling_insertion_target(&target_workspace, config)?
+      }
+      Direction::Down | Direction::Right => {
+        (target_workspace.clone().into(), 0)
+      }
+      _ => (
+        target_workspace.clone().into(),
+        target_workspace.child_count(),
+      ),
+    };
+
     move_container_within_tree(
       &window_to_move.clone().into(),
-      &target_workspace.clone().into(),
+      &target_parent,
       target_index,
       state,
     )?;
+
+    restore_dwindle_layout(&workspace, config)?;
 
     if let Some(focus_target) = focus_target {
       set_focused_descendant(
@@ -523,4 +539,89 @@ fn snap_to_monitor_edge(
   };
 
   window_pos.translate_to_coordinates(x, y)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::mem::ManuallyDrop;
+
+  use wm_common::TilingDirection;
+  use wm_platform::{Direction, Rect};
+
+  use super::move_window_in_direction;
+  use crate::{
+    models::{Monitor, SplitContainer, TilingWindow, Workspace},
+    test_utils::{MOCK_MONITOR_HEIGHT, MOCK_MONITOR_WIDTH},
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  /// Creates a state with the layouts `H[a V[b c]]` and `H[d e]` on two
+  /// adjacent monitors.
+  fn two_monitors() -> ManuallyDrop<WmState> {
+    let window =
+      |title: &str| TilingWindow::mock().title(title.to_string()).call();
+
+    let monitor = |name: &str, x, tiling_containers| {
+      let bounds =
+        Rect::from_xy(x, 0, MOCK_MONITOR_WIDTH, MOCK_MONITOR_HEIGHT);
+
+      Monitor::mock()
+        .bounds(bounds.clone())
+        .working_area(bounds)
+        .workspaces(vec![Workspace::mock()
+          .name(name.to_string())
+          .tiling_containers(tiling_containers)
+          .call()])
+        .call()
+    };
+
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![window("b").into(), window("c").into()])
+      .call();
+
+    WmState::mock(vec![
+      monitor("1", 0, vec![window("a").into(), split.into()]),
+      monitor(
+        "2",
+        MOCK_MONITOR_WIDTH,
+        vec![window("d").into(), window("e").into()],
+      ),
+    ])
+  }
+
+  fn move_right(title: &str, state: &mut WmState, config: &UserConfig) {
+    move_window_in_direction(
+      state.window_by_title(title),
+      &Direction::Right,
+      state,
+      config,
+    )
+    .unwrap();
+  }
+
+  #[test]
+  fn default_layout_inserts_at_edge_of_next_monitor() {
+    let mut state = two_monitors();
+    let config = UserConfig::mock("{}");
+
+    move_right("c", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "H[a V[b] c]");
+
+    move_right("c", &mut state, &config);
+    assert_eq!(state.workspace_layout("2"), "H[c d e]");
+  }
+
+  #[test]
+  fn dwindle_splits_window_on_next_monitor() {
+    let mut state = two_monitors();
+    let config =
+      UserConfig::mock("window_behavior: { tiling_layout: 'dwindle' }");
+
+    move_right("c", &mut state, &config);
+    move_right("c", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "H[a b]");
+    assert_eq!(state.workspace_layout("2"), "H[V[d c] e]");
+  }
 }

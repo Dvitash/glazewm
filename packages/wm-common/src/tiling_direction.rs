@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
-use wm_platform::Direction;
+use wm_platform::{Direction, Rect};
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +43,24 @@ impl TilingDirection {
     match direction {
       Direction::Left | Direction::Right => Self::Horizontal,
       Direction::Up | Direction::Down => Self::Vertical,
+    }
+  }
+
+  /// Gets the tiling direction that splits a rect along its longer side.
+  ///
+  /// Example:
+  /// ```
+  /// # use wm_common::TilingDirection;
+  /// # use wm_platform::Rect;
+  /// let dir = TilingDirection::from_longer_side(&Rect::from_xy(0, 0, 2, 1));
+  /// assert_eq!(dir, TilingDirection::Horizontal);
+  /// ```
+  #[must_use]
+  pub fn from_longer_side(rect: &Rect) -> Self {
+    if rect.width() >= rect.height() {
+      Self::Horizontal
+    } else {
+      Self::Vertical
     }
   }
 }

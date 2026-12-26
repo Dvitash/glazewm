@@ -28,8 +28,9 @@ pub fn flatten_child_split_containers(
       // Handle case where the parent is a split container and has a
       // single split container child.
       if let Some(split_child) = tiling_children[0].as_split() {
+        let tiling_direction = split_child.tiling_direction();
         flatten_split_container(split_child.clone())?;
-        parent.set_tiling_direction(parent.tiling_direction().inverse());
+        parent.set_tiling_direction(tiling_direction);
       }
     } else {
       let split_children = tiling_children

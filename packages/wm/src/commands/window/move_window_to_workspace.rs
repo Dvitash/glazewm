@@ -1,10 +1,12 @@
 use anyhow::Context;
 use tracing::info;
-use wm_common::WindowState;
 
 use crate::{
   commands::{
-    container::{move_container_within_tree, set_focused_descendant},
+    container::{
+      move_container_within_tree, restore_dwindle_layout,
+      set_focused_descendant, tiling_insertion_target,
+    },
     workspace::activate_workspace,
   },
   models::{WindowContainer, WorkspaceTarget},
@@ -82,32 +84,24 @@ pub fn move_window_to_workspace(
       target_monitor.descendant_focus_order().next()
     };
 
-    let insertion_sibling = target_workspace
-      .descendant_focus_order()
-      .filter_map(|descendant| descendant.as_window_container().ok())
-      .find(|descendant| descendant.state() == WindowState::Tiling);
-
     // Insert the window into the target workspace.
-    match (window.is_tiling_window(), insertion_sibling.is_some()) {
-      (true, true) => {
-        if let Some(insertion_sibling) = insertion_sibling {
-          move_container_within_tree(
-            &window.clone().into(),
-            &insertion_sibling.clone().parent().context("No parent.")?,
-            insertion_sibling.index() + 1,
-            state,
-          )?;
-        }
-      }
-      _ => {
-        move_container_within_tree(
-          &window.clone().into(),
-          &target_workspace.clone().into(),
-          target_workspace.child_count(),
-          state,
-        )?;
-      }
-    }
+    let (target_parent, target_index) = if window.is_tiling_window() {
+      tiling_insertion_target(&target_workspace, config)?
+    } else {
+      (
+        target_workspace.clone().into(),
+        target_workspace.child_count(),
+      )
+    };
+
+    move_container_within_tree(
+      &window.clone().into(),
+      &target_parent,
+      target_index,
+      state,
+    )?;
+
+    restore_dwindle_layout(&current_workspace, config)?;
 
     // When moving a focused window within the tree to another workspace,
     // the target workspace will get displayed. If moving the window e.g.
@@ -145,4 +139,112 @@ pub fn move_window_to_workspace(
   }
 
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::mem::ManuallyDrop;
+
+  use wm_common::TilingDirection;
+  use wm_platform::Rect;
+
+  use super::move_window_to_workspace;
+  use crate::{
+    models::{
+      Monitor, SplitContainer, TilingWindow, Workspace, WorkspaceTarget,
+    },
+    test_utils::{MOCK_MONITOR_HEIGHT, MOCK_MONITOR_WIDTH},
+    user_config::UserConfig,
+    wm_state::WmState,
+  };
+
+  /// Creates a state with the layouts `H[a V[b c]]` and `H[d e]` on two
+  /// adjacent monitors.
+  fn two_monitors() -> ManuallyDrop<WmState> {
+    let window =
+      |title: &str| TilingWindow::mock().title(title.to_string()).call();
+
+    let monitor = |name: &str, x, tiling_containers| {
+      let bounds =
+        Rect::from_xy(x, 0, MOCK_MONITOR_WIDTH, MOCK_MONITOR_HEIGHT);
+
+      Monitor::mock()
+        .bounds(bounds.clone())
+        .working_area(bounds)
+        .workspaces(vec![Workspace::mock()
+          .name(name.to_string())
+          .tiling_containers(tiling_containers)
+          .call()])
+        .call()
+    };
+
+    let split = SplitContainer::mock()
+      .tiling_direction(TilingDirection::Vertical)
+      .tiling_containers(vec![window("b").into(), window("c").into()])
+      .call();
+
+    WmState::mock(vec![
+      monitor("1", 0, vec![window("a").into(), split.into()]),
+      monitor(
+        "2",
+        MOCK_MONITOR_WIDTH,
+        vec![window("d").into(), window("e").into()],
+      ),
+    ])
+  }
+
+  fn move_to_second_workspace(
+    title: &str,
+    state: &mut WmState,
+    config: &UserConfig,
+  ) {
+    move_window_to_workspace(
+      state.window_by_title(title),
+      WorkspaceTarget::Name("2".to_string()),
+      state,
+      config,
+    )
+    .unwrap();
+  }
+
+  #[test]
+  fn default_layout_shares_parent() {
+    let mut state = two_monitors();
+    let config = UserConfig::mock("{}");
+
+    move_to_second_workspace("a", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "V[b c]");
+    assert_eq!(state.workspace_layout("2"), "H[d a e]");
+
+    move_to_second_workspace("b", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "V[c]");
+  }
+
+  #[test]
+  fn dwindle_splits_window_in_target_workspace() {
+    let mut state = two_monitors();
+    let config =
+      UserConfig::mock("window_behavior: { tiling_layout: 'dwindle' }");
+
+    move_to_second_workspace("a", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "V[b c]");
+    assert_eq!(state.workspace_layout("2"), "H[V[d a] e]");
+
+    // The original workspace goes back to the monitor's orientation.
+    move_to_second_workspace("b", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "H[c]");
+
+    move_to_second_workspace("c", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "H[]");
+  }
+
+  #[test]
+  fn dwindle_removes_redundant_split() {
+    let mut state = two_monitors();
+    let config =
+      UserConfig::mock("window_behavior: { tiling_layout: 'dwindle' }");
+
+    move_to_second_workspace("c", &mut state, &config);
+    assert_eq!(state.workspace_layout("1"), "H[a b]");
+  }
 }

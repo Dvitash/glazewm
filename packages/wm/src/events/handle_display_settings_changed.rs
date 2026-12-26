@@ -3,7 +3,7 @@ use wm_common::try_warn;
 
 use crate::{
   commands::monitor::{
-    add_monitor, move_bounded_workspaces_to_new_monitor, remove_monitor,
+    add_monitor, reconcile_bound_workspaces, remove_monitor,
     sort_monitors, update_monitor,
   },
   models::{Monitor, NativeMonitorProperties},
@@ -48,13 +48,10 @@ pub fn handle_display_settings_changed(
     }
   }
 
-  let mut new_monitors: Vec<Monitor> = Vec::new();
-
   // Pair unmatched displays with unmatched monitors, or add new ones.
   for (display, properties) in unmatched_displays {
     if pending_monitors.is_empty() {
-      let monitor = add_monitor(display, properties, state)?;
-      new_monitors.push(monitor);
+      add_monitor(display, properties, state)?;
     } else {
       let monitor = pending_monitors.remove(0);
       update_monitor(&monitor, &display, properties, state)?;
@@ -77,9 +74,10 @@ pub fn handle_display_settings_changed(
   // Sort monitors by position.
   sort_monitors(&state.root_container)?;
 
-  for new_monitor in new_monitors {
-    move_bounded_workspaces_to_new_monitor(&new_monitor, state, config)?;
-  }
+  // Any of the monitor indices might have changed, so ensure that all
+  // bound workspaces are on the correct monitor. This also adds
+  // workspaces to new monitors.
+  reconcile_bound_workspaces(state, config)?;
 
   for window in state.windows() {
     // Display setting changes can spread windows out sporadically, so mark

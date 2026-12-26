@@ -108,6 +108,11 @@ general:
   # Whether to automatically focus windows underneath the cursor.
   focus_follows_cursor: false
 
+  # Windows that pause `focus_follows_cursor` while they have focus. Useful
+  # for launchers and menus that close when they lose focus. Uses the same
+  # match options as `window_rules`.
+  focus_follows_cursor_pause_when_focused: []
+
   # Whether to switch back and forth between the previously focused
   # workspace when focusing the current workspace.
   toggle_workspace_on_refocus: false
@@ -312,6 +317,19 @@ window_behavior:
   # New windows are created in this state whenever possible.
   # Allowed values: 'tiling', 'floating'.
   initial_state: "tiling"
+
+  # Which workspace new windows are created in, unless a window rule moves
+  # them to a workspace.
+  # - 'focused': The focused workspace.
+  # - 'cursor': The workspace shown on the monitor with the cursor.
+  # - 'window_monitor': The workspace shown on the monitor where the OS
+  #   placed the window.
+  spawn_on: "focused"
+
+  # How new tiling windows are arranged.
+  # - 'default': Next to the last focused window.
+  # - 'dwindle': Split the last focused window in half along its longer side.
+  tiling_layout: "default"
 
   # Sets the default options for when a new window is created. This also
   # changes the defaults for when the state change commands, like

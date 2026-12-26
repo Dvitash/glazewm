@@ -3,21 +3,28 @@
 //! This module provides default values and helper functions used by the
 //! mock builders in the model modules.
 
+use std::mem::ManuallyDrop;
+
 use bon::bon;
+use tokio::sync::mpsc;
 use wm_common::{
   FloatingStateConfig, GapsConfig, TilingDirection, WindowState,
   WorkspaceConfig,
 };
-use wm_platform::{Display, NativeWindow, Rect, RectDelta};
+use wm_platform::{Dispatcher, Display, NativeWindow, Rect, RectDelta};
 
 use crate::{
   commands::container::attach_container,
   models::{
-    Monitor, NativeMonitorProperties, NativeWindowProperties,
+    Container, Monitor, NativeMonitorProperties, NativeWindowProperties,
     NonTilingWindow, SplitContainer, TilingContainer, TilingWindow,
-    Workspace,
+    WindowContainer, Workspace,
   },
-  traits::TilingSizeGetters,
+  traits::{
+    CommonGetters, TilingDirectionGetters, TilingSizeGetters,
+    WindowGetters,
+  },
+  wm_state::WmState,
 };
 
 pub const MOCK_MONITOR_WIDTH: i32 = 1680;
@@ -47,6 +54,87 @@ pub fn mock_window_rect() -> Rect {
 
 pub fn mock_border_delta() -> RectDelta {
   RectDelta::zero()
+}
+
+impl WmState {
+  /// Creates a mock `WmState` with the given monitors, where the first
+  /// monitor has focus.
+  ///
+  /// The state is never dropped, since that calls platform APIs to restore
+  /// its windows.
+  pub fn mock(monitors: Vec<Monitor>) -> ManuallyDrop<Self> {
+    let (event_tx, _) = mpsc::unbounded_channel();
+    let (exit_tx, _) = mpsc::unbounded_channel();
+    let state = Self::new(Dispatcher::mock(), event_tx, exit_tx);
+
+    for monitor in monitors {
+      attach_container(
+        &monitor.into(),
+        &state.root_container.clone().into(),
+        None,
+      )
+      .unwrap();
+    }
+
+    ManuallyDrop::new(state)
+  }
+
+  /// Gets a window by its title.
+  pub fn window_by_title(&self, title: &str) -> WindowContainer {
+    self
+      .windows()
+      .into_iter()
+      .find(|window| window.native_properties().title == title)
+      .unwrap_or_else(|| panic!("No window with title '{title}'."))
+  }
+
+  /// Gets a description of a workspace's layout. See [`layout`].
+  pub fn workspace_layout(&self, name: &str) -> String {
+    layout(&self.workspace_by_name(name).unwrap().into())
+  }
+
+  /// Gets the names of the workspaces on each monitor, where the displayed
+  /// workspace is marked with an asterisk.
+  pub fn workspace_names(&self) -> Vec<Vec<String>> {
+    self
+      .monitors()
+      .iter()
+      .map(|monitor| {
+        monitor
+          .workspaces()
+          .iter()
+          .map(|workspace| {
+            let marker = if workspace.is_displayed() { "*" } else { "" };
+            format!("{}{marker}", workspace.config().name)
+          })
+          .collect()
+      })
+      .collect()
+  }
+}
+
+/// Describes a container's layout by its tiling directions and window
+/// titles (e.g. `H[a V[b c]]`). Non-tiling windows are in parentheses.
+pub fn layout(container: &Container) -> String {
+  if let Ok(parent) = container.as_direction_container() {
+    let direction = match parent.tiling_direction() {
+      TilingDirection::Horizontal => "H",
+      TilingDirection::Vertical => "V",
+    };
+
+    let children =
+      parent.children().iter().map(layout).collect::<Vec<_>>();
+
+    return format!("{direction}[{}]", children.join(" "));
+  }
+
+  let window = container.as_window_container().unwrap();
+  let title = window.native_properties().title;
+
+  match window {
+    WindowContainer::TilingWindow(_) => title,
+    WindowContainer::NonTilingWindow(_) => format!("({title})"),
+  }
 }
 
 #[bon]
@@ -114,6 +202,10 @@ impl NativeWindowProperties {
   pub fn mock(
     #[builder(default = String::new())] title: String,
     #[builder(default = String::new())] process_name: String,
+    // LINT: `class_name` is only used on Windows.
+    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    #[builder(default = String::new())]
+    class_name: String,
     #[builder(default = mock_window_rect())] frame: Rect,
     #[builder(default = false)] is_minimized: bool,
     #[builder(default = false)] is_maximized: bool,
@@ -127,7 +219,7 @@ impl NativeWindowProperties {
       is_maximized,
       is_resizable,
       #[cfg(target_os = "windows")]
-      class_name: String::new(),
+      class_name,
       #[cfg(target_os = "windows")]
       shadow_borders: mock_border_delta(),
     }
@@ -230,6 +322,8 @@ impl Workspace {
   pub fn mock(
     #[builder(default = "1".to_string())] name: String,
     display_name: Option<String>,
+    bind_to_monitor: Option<u32>,
+    #[builder(default = false)] keep_alive: bool,
     #[builder(default = TilingDirection::Horizontal)]
     tiling_direction: TilingDirection,
     #[builder(default = GapsConfig::default())] gaps_config: GapsConfig,
@@ -239,8 +333,8 @@ impl Workspace {
     let config = WorkspaceConfig {
       name,
       display_name,
-      bind_to_monitor: None,
-      keep_alive: false,
+      bind_to_monitor,
+      keep_alive,
     };
 
     let workspace = Self::new(config, gaps_config, tiling_direction);

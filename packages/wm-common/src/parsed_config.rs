@@ -76,6 +76,11 @@ pub struct GeneralConfig {
   /// Whether to automatically focus windows underneath the cursor.
   pub focus_follows_cursor: bool,
 
+  /// Windows that pause `focus_follows_cursor` for as long as they have
+  /// native focus (e.g. launchers, menus, and other overlays that close
+  /// when they lose focus).
+  pub focus_follows_cursor_pause_when_focused: Vec<WindowMatchConfig>,
+
   /// Whether to switch back and forth between the previously focused
   /// workspace when focusing the current workspace.
   pub toggle_workspace_on_refocus: bool,
@@ -103,6 +108,7 @@ impl Default for GeneralConfig {
     GeneralConfig {
       cursor_jump: CursorJumpConfig::default(),
       focus_follows_cursor: false,
+      focus_follows_cursor_pause_when_focused: vec![],
       toggle_workspace_on_refocus: true,
       startup_commands: vec![],
       shutdown_commands: vec![],
@@ -169,6 +175,12 @@ pub struct WindowBehaviorConfig {
   /// New windows are created in this state whenever possible.
   pub initial_state: InitialWindowState,
 
+  /// Which workspace new windows are created in.
+  pub spawn_on: SpawnTarget,
+
+  /// How new tiling windows are arranged within a workspace.
+  pub tiling_layout: TilingLayout,
+
   /// Sets the default options for when a new window is created. This also
   /// changes the defaults for when the state change commands, like
   /// `set_floating`, are used without any flags.
@@ -181,6 +193,38 @@ pub enum InitialWindowState {
   #[default]
   Tiling,
   Floating,
+}
+
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnTarget {
+  /// The focused workspace.
+  #[default]
+  Focused,
+
+  /// The displayed workspace on the monitor that has the cursor.
+  Cursor,
+
+  /// The displayed workspace on the monitor where the OS placed the
+  /// window.
+  WindowMonitor,
+}
+
+#[derive(
+  Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TilingLayout {
+  /// New windows are added next to the last focused window, sharing its
+  /// parent container.
+  #[default]
+  Default,
+
+  /// New windows split the last focused window in half along its longer
+  /// side.
+  Dwindle,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

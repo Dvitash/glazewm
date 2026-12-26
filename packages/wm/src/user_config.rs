@@ -2,12 +2,12 @@ use std::{collections::HashMap, env, fs, path::PathBuf};
 
 use anyhow::{Context, Result};
 use wm_common::{
-  InvokeCommand, KeybindingConfig, MatchType, ParsedConfig,
+  InvokeCommand, KeybindingConfig, MatchType, ParsedConfig, TilingLayout,
   WindowMatchConfig, WindowRuleConfig, WindowRuleEvent, WorkspaceConfig,
 };
 
 use crate::{
-  models::{Monitor, WindowContainer, Workspace},
+  models::{Monitor, NativeWindowProperties, WindowContainer, Workspace},
   traits::{CommonGetters, WindowGetters},
 };
 
@@ -145,52 +145,36 @@ impl UserConfig {
     // Default ignore rules.
     window_rules.push(WindowRuleConfig {
       commands: vec![InvokeCommand::Ignore],
-      match_window: vec![
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "SearchApp".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "SearchHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            equals: "ShellExperienceHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W10/11 start menu.
-            equals: "StartMenuExperienceHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W10/11 screen snipping tool.
-            equals: "ScreenClippingHost".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-        WindowMatchConfig {
-          window_process: Some(MatchType::Equals {
-            // W11 lock screen.
-            equals: "LockApp".to_string(),
-          }),
-          ..WindowMatchConfig::default()
-        },
-      ],
+      match_window: Self::shell_overlays(),
       on: vec![WindowRuleEvent::Manage],
       run_once: true,
     });
 
     window_rules
+  }
+
+  /// OS overlays that are never managed and that close (or misbehave) if
+  /// focus is taken from them.
+  fn shell_overlays() -> Vec<WindowMatchConfig> {
+    [
+      "SearchApp",
+      "SearchHost",
+      "ShellExperienceHost",
+      // W10/11 start menu.
+      "StartMenuExperienceHost",
+      // W10/11 screen snipping tool.
+      "ScreenClippingHost",
+      // W11 lock screen.
+      "LockApp",
+    ]
+    .into_iter()
+    .map(|process_name| WindowMatchConfig {
+      window_process: Some(MatchType::Equals {
+        equals: process_name.to_string(),
+      }),
+      ..WindowMatchConfig::default()
+    })
+    .collect()
   }
 
   fn window_rules_by_event(
@@ -224,64 +208,111 @@ impl UserConfig {
     window: &WindowContainer,
     event: &WindowRuleEvent,
   ) -> Vec<WindowRuleConfig> {
-    let window_title = window.native_properties().title;
-    #[cfg(target_os = "windows")]
-    let window_class = window.native_properties().class_name;
-    let window_process = window.native_properties().process_name;
+    let done_window_rules = window.done_window_rules();
 
-    let pending_window_rules = self
+    self
+      .matching_window_rules(&window.native_properties(), event)
+      // Skip if window has already ran the rule.
+      .filter(|rule| !done_window_rules.contains(rule))
+      .cloned()
+      .collect()
+  }
+
+  /// Whether a window rule decides where a new window goes, either by
+  /// moving it to a workspace or by leaving it unmanaged.
+  pub fn has_placement_rule(
+    &self,
+    properties: &NativeWindowProperties,
+  ) -> bool {
+    self
+      .matching_window_rules(properties, &WindowRuleEvent::Manage)
+      .flat_map(|rule| &rule.commands)
+      .any(|command| match command {
+        InvokeCommand::Ignore => true,
+        // Every other `move` argument targets a workspace.
+        InvokeCommand::Move(args) => args.direction.is_none(),
+        _ => false,
+      })
+  }
+
+  /// Whether `focus_follows_cursor` should be paused while a window with
+  /// the given properties has native focus.
+  pub fn is_focus_follows_cursor_paused_by(
+    &self,
+    properties: &NativeWindowProperties,
+  ) -> bool {
+    self
+      .value
+      .general
+      .focus_follows_cursor_pause_when_focused
+      .iter()
+      .chain(&Self::shell_overlays())
+      .any(|match_config| Self::is_window_match(match_config, properties))
+  }
+
+  /// Window rules for the given event that match a window with the given
+  /// properties.
+  fn matching_window_rules<'a>(
+    &'a self,
+    properties: &'a NativeWindowProperties,
+    event: &WindowRuleEvent,
+  ) -> impl Iterator<Item = &'a WindowRuleConfig> {
+    self
       .window_rules_by_event
       .get(event)
-      .unwrap_or(&Vec::new())
-      .iter()
-      .filter(|rule| {
-        // Skip if window has already ran the rule.
-        if window.done_window_rules().contains(rule) {
-          return false;
-        }
-
-        // Check if the window matches the rule.
+      .into_iter()
+      .flatten()
+      .filter(move |rule| {
         rule.match_window.iter().any(|match_config| {
-          let is_process_match = match_config
-            .window_process
-            .as_ref()
-            .is_none_or(|match_type| {
-              // TODO: Temp fix for matching Zebar on both platforms with
-              // the same process name. Consider using lowercase for every
-              // `equals` match type.
-              if window_process == "Zebar" {
-                match_type.is_match("Zebar")
-                  || match_type.is_match("zebar")
-              } else {
-                match_type.is_match(&window_process)
-              }
-            });
-
-          let is_class_match = {
-            #[cfg(target_os = "windows")]
-            {
-              match_config.window_class.as_ref().is_none_or(|match_type| {
-                match_type.is_match(&window_class)
-              })
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-              match_config.window_class.is_none()
-            }
-          };
-
-          let is_title_match = match_config
-            .window_title
-            .as_ref()
-            .is_none_or(|match_type| match_type.is_match(&window_title));
-
-          is_process_match && is_class_match && is_title_match
+          Self::is_window_match(match_config, properties)
         })
       })
-      .cloned()
-      .collect::<Vec<_>>();
+  }
 
-    pending_window_rules
+  /// Whether a window with the given properties meets all criteria of the
+  /// match config.
+  fn is_window_match(
+    match_config: &WindowMatchConfig,
+    properties: &NativeWindowProperties,
+  ) -> bool {
+    let is_process_match = match_config
+      .window_process
+      .as_ref()
+      .is_none_or(|match_type| {
+        // TODO: Temp fix for matching Zebar on both platforms with
+        // the same process name. Consider using lowercase for every
+        // `equals` match type.
+        if properties.process_name == "Zebar" {
+          match_type.is_match("Zebar") || match_type.is_match("zebar")
+        } else {
+          match_type.is_match(&properties.process_name)
+        }
+      });
+
+    let is_class_match = {
+      #[cfg(target_os = "windows")]
+      {
+        match_config.window_class.as_ref().is_none_or(|match_type| {
+          match_type.is_match(&properties.class_name)
+        })
+      }
+      #[cfg(not(target_os = "windows"))]
+      {
+        match_config.window_class.is_none()
+      }
+    };
+
+    let is_title_match = match_config
+      .window_title
+      .as_ref()
+      .is_none_or(|match_type| match_type.is_match(&properties.title));
+
+    is_process_match && is_class_match && is_title_match
+  }
+
+  /// Whether new tiling windows should be arranged in a dwindle layout.
+  pub fn is_dwindle_layout(&self) -> bool {
+    self.value.window_behavior.tiling_layout == TilingLayout::Dwindle
   }
 
   pub fn inactive_workspace_configs(
@@ -376,5 +407,141 @@ impl UserConfig {
         true
       }
     })
+  }
+}
+
+#[cfg(test)]
+impl UserConfig {
+  /// Creates a mock `UserConfig` from a YAML string.
+  pub fn mock(config_str: &str) -> Self {
+    let value: ParsedConfig = serde_yaml::from_str(config_str).unwrap();
+
+    Self {
+      path: PathBuf::new(),
+      window_rules_by_event: Self::window_rules_by_event(&value),
+      value,
+      value_str: config_str.to_string(),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use wm_common::{
+    MatchType, SpawnTarget, TilingLayout, WindowMatchConfig,
+  };
+
+  use super::{UserConfig, SAMPLE_CONFIG};
+  use crate::models::NativeWindowProperties;
+
+  fn process(name: &str) -> NativeWindowProperties {
+    NativeWindowProperties::mock()
+      .process_name(name.to_string())
+      .call()
+  }
+
+  #[test]
+  fn new_options_default_to_upstream_behavior() {
+    let without_options = UserConfig::mock(
+      "general: { focus_follows_cursor: true }\n\
+       window_behavior: { initial_state: 'tiling' }",
+    );
+
+    for config in [without_options, UserConfig::mock(SAMPLE_CONFIG)] {
+      let behavior = &config.value.window_behavior;
+      assert_eq!(behavior.spawn_on, SpawnTarget::Focused);
+      assert_eq!(behavior.tiling_layout, TilingLayout::Default);
+      assert_eq!(
+        config.value.general.focus_follows_cursor_pause_when_focused,
+        vec![]
+      );
+    }
+  }
+
+  #[test]
+  fn parses_new_options() {
+    let config = UserConfig::mock(
+      "
+      general:
+        focus_follows_cursor_pause_when_focused:
+          - window_process: { equals: 'Flow.Launcher' }
+      window_behavior:
+        spawn_on: 'cursor'
+        tiling_layout: 'dwindle'
+      ",
+    );
+
+    let behavior = &config.value.window_behavior;
+    assert_eq!(behavior.spawn_on, SpawnTarget::Cursor);
+    assert_eq!(behavior.tiling_layout, TilingLayout::Dwindle);
+    assert_eq!(
+      config.value.general.focus_follows_cursor_pause_when_focused,
+      vec![WindowMatchConfig {
+        window_process: Some(MatchType::Equals {
+          equals: "Flow.Launcher".to_string(),
+        }),
+        ..WindowMatchConfig::default()
+      }]
+    );
+
+    let config =
+      UserConfig::mock("window_behavior: { spawn_on: 'window_monitor' }");
+    assert_eq!(
+      config.value.window_behavior.spawn_on,
+      SpawnTarget::WindowMonitor
+    );
+  }
+
+  #[test]
+  fn detects_placement_rules() {
+    let config = UserConfig::mock(
+      "
+      window_rules:
+        - commands: ['move --workspace 2']
+          match: [{ window_process: { equals: 'to_workspace' } }]
+        - commands: ['ignore']
+          match: [{ window_process: { equals: 'ignored' } }]
+        - commands: ['set-floating', 'move --direction left']
+          match: [{ window_process: { equals: 'other' } }]
+        - commands: ['move --workspace 2']
+          match: [{ window_process: { equals: 'on_focus' } }]
+          on: ['focus']
+      ",
+    );
+
+    assert!(config.has_placement_rule(&process("to_workspace")));
+    assert!(config.has_placement_rule(&process("ignored")));
+    assert!(!config.has_placement_rule(&process("other")));
+    assert!(!config.has_placement_rule(&process("on_focus")));
+    assert!(!config.has_placement_rule(&process("unmatched")));
+  }
+
+  #[test]
+  fn pauses_focus_follows_cursor_for_overlays() {
+    let config = UserConfig::mock(
+      "
+      general:
+        focus_follows_cursor_pause_when_focused:
+          - window_process: { equals: 'Flow.Launcher' }
+          - window_process: { equals: 'zebar' }
+            window_title: { equals: 'menu' }
+      ",
+    );
+
+    let is_paused_by =
+      |properties| config.is_focus_follows_cursor_paused_by(&properties);
+
+    assert!(is_paused_by(process("Flow.Launcher")));
+    assert!(is_paused_by(process("StartMenuExperienceHost")));
+    assert!(!is_paused_by(process("WinarchyVitals")));
+
+    // All criteria of an entry need to match.
+    assert!(!is_paused_by(process("zebar")));
+    assert!(is_paused_by(
+      NativeWindowProperties::mock()
+        .process_name("zebar".to_string())
+        .title("menu".to_string())
+        .call()
+    ));
   }
 }
