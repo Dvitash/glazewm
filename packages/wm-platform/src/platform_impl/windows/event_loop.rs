@@ -15,10 +15,11 @@ use windows::{
     System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
       CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-      GetMessageW, PostMessageW, PostThreadMessageW, RegisterClassW,
-      RegisterWindowMessageW, SendMessageW, TranslateMessage, CS_HREDRAW,
-      CS_VREDRAW, CW_USEDEFAULT, MSG, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW,
-      WNDPROC, WS_OVERLAPPEDWINDOW,
+      GetMessageW, PeekMessageW, PostMessageW, PostThreadMessageW,
+      RegisterClassW, RegisterWindowMessageW, SendMessageW,
+      TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, MSG,
+      PM_REMOVE, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSW, WNDPROC,
+      WS_OVERLAPPEDWINDOW,
     },
   },
 };
@@ -198,15 +199,6 @@ impl EventLoop {
     }
 
     tracing::info!("Event loop thread exiting.");
-    unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }?;
-
-    Ok(())
-  }
-
-  /// Shuts down the event loop gracefully.
-  pub(crate) fn shutdown(&mut self) -> crate::Result<()> {
-    tracing::info!("Shutting down event loop.");
-    self.source.send_stop()?;
 
     Ok(())
   }
@@ -290,8 +282,22 @@ impl EventLoop {
 
 impl Drop for EventLoop {
   fn drop(&mut self) {
-    if let Err(err) = self.shutdown() {
-      tracing::warn!("Failed to shut down event loop: {err}");
+    // SAFETY: `EventLoop` is `!Send`, so this is the thread that created
+    // the message window.
+    if let Err(err) =
+      unsafe { DestroyWindow(HWND(self.source.message_window_handle)) }
+    {
+      tracing::warn!("Failed to destroy message window: {err}");
     }
+
+    // Discard stop requests that weren't consumed by the message loop.
+    // Otherwise, the next event loop on this thread would exit
+    // immediately.
+    let mut msg = MSG::default();
+    while unsafe {
+      PeekMessageW(&raw mut msg, None, WM_QUIT, WM_QUIT, PM_REMOVE)
+    }
+    .as_bool()
+    {}
   }
 }

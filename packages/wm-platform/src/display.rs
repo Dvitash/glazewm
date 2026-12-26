@@ -310,11 +310,22 @@ mod tests {
     let (event_loop, dispatcher) = EventLoop::new().unwrap();
 
     let thread = std::thread::spawn(move || {
-      let display = platform_impl::nearest_display(
-        // Assumes that there is at least one window currently visible.
-        &dispatcher.visible_windows().unwrap()[0],
-        &dispatcher,
-      );
+      // The desktop window always exists, unlike visible windows (e.g. on
+      // headless Wine).
+      #[cfg(target_os = "windows")]
+      let window = platform_impl::NativeWindow::new(
+        unsafe {
+          windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow()
+        }
+        .0,
+      )
+      .into();
+
+      // Assumes that there is at least one window currently visible.
+      #[cfg(target_os = "macos")]
+      let window = dispatcher.visible_windows().unwrap().remove(0);
+
+      let display = platform_impl::nearest_display(&window, &dispatcher);
       dispatcher.stop_event_loop().unwrap();
       display
     });

@@ -63,5 +63,9 @@ pub fn my_function() { ... }
 
 - Use `#[cfg(test)]` for test modules.
 - Write unit tests for core functionality.
+- On Linux, plain `cargo test` doesn't compile. Use `resources/scripts/test-linux.sh`, which cross-compiles to Windows and runs headless under Wine. It takes `cargo test` args:
+  - `resources/scripts/test-linux.sh` runs the default crates (`wm`, `wm-cli`).
+  - `resources/scripts/test-linux.sh --workspace -- --test-threads=1` runs everything. `wm-platform` tests need `--test-threads=1`.
+- Wine doesn't cover real DWM, multi-monitor or shell behavior. Check those on Windows.
 
 </test_guidelines>
